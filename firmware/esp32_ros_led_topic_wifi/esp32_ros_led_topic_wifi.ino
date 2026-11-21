@@ -58,7 +58,7 @@
 // reachable by the ESP32 on the same 2.4 GHz network.
 char wifi_ssid[] = "NOME_DA_REDE_2G4";
 char wifi_password[] = "SENHA_DA_REDE";
-char agent_ip[] = "192.168.0.78";
+char agent_ip[] = "IP_DO_COMPUTADOR";
 const uint32_t agent_port = 8888;
 
 // Global variables and micro-ROS entities
@@ -89,6 +89,16 @@ enum states {
   AGENT_CONNECTED,
   AGENT_DISCONNECTED
 } state;
+
+uint8_t agent_missed_pings = 0;
+
+void check_agent_connection() {
+  if (RMW_RET_OK == rmw_uros_ping_agent(100, 2)) {
+    agent_missed_pings = 0;
+  } else if (++agent_missed_pings >= 3) {
+    state = AGENT_DISCONNECTED;
+  }
+}
 
 // Set the color of the LED using RGB values
 void set_led_color(int r, int g, int b) {
@@ -293,12 +303,14 @@ void destroy_entities() {
   rcl_node_fini(&node);
   rclc_support_fini(&support);
 
-  set_led_color(0, 0, 0); // Turn off LED on cleanup
+  // Preserve the last LED color during a transient Agent reconnect.
 }
 
 // Arduino setup function
 void setup() {
+  Serial.begin(115200);
   WiFi.mode(WIFI_STA); // Set Wi-Fi to station mode
+  WiFi.setSleep(false); // Reduce latency and avoid Wi-Fi sleep stalls
   WiFi.disconnect();   // Disconnect from any previously connected networks
 
   strip.begin();
@@ -327,9 +339,8 @@ void loop() {
     break;
   case AGENT_CONNECTED:
     // Maintain connection and spin executor
-    EXECUTE_EVERY_N_MS(200, state = (RMW_RET_OK == rmw_uros_ping_agent(100, 1))
-                                        ? AGENT_CONNECTED
-                                        : AGENT_DISCONNECTED;);
+    // Allow short Wi-Fi jitter without destroying the ROS entities.
+    EXECUTE_EVERY_N_MS(1000, check_agent_connection());
     if (state == AGENT_CONNECTED) {
       rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
     }
