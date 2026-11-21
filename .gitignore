@@ -1,0 +1,6 @@
+.build/
+.codex/
+.agents/
+.aws/
+__pycache__/
+*.pyc

@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Controle RGB — ESP32 + micro-ROS</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { max-width: 46rem; margin: 2rem auto; padding: 0 1rem; }
+    input, button { font: inherit; padding: .7rem; border-radius: .5rem; border: 1px solid #888; }
+    input { width: min(100%, 24rem); } button { cursor: pointer; margin: .3rem .3rem 0 0; }
+    input[type=range] { width: 100%; padding: 0; accent-color: #555; }
+    .rgb-row { display: grid; grid-template-columns: 4rem 1fr 3rem; align-items: center; gap: .7rem; margin: .8rem 0; }
+    .rgb-row input[type=number] { width: 3rem; padding: .35rem; }
+    #preview { width: 7rem; height: 7rem; border-radius: 50%; margin: 1rem auto; border: 4px solid #888; box-shadow: 0 0 2rem #888; }
+    .presets button { min-width: 5.2rem; }
+    .red { background:#e53935; color:white; } .green { background:#43a047; color:white; }
+    .blue { background:#1e88e5; color:white; } .white { background:#eee; color:#222; }
+    .card { padding: 1rem; border: 1px solid #888; border-radius: .8rem; margin: 1rem 0; }
+    #status { font-weight: 700; } .ok { color: #16803c; } .bad { color: #c62828; }
+    #heartbeat { font-size: 2.4rem; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <h1>Controle RGB do ESP32</h1>
+  <div class="card">
+    <label for="url">URL do rosbridge</label><br>
+    <input id="url" type="url"><button id="connect">Conectar</button>
+    <p>Status: <span id="status" class="bad">desconectado</span></p>
+  </div>
+  <div class="card">
+    <div>Último heartbeat</div><div id="heartbeat">—</div>
+    <p id="signal">sem sinal do ESP32</p>
+  </div>
+  <div class="card">
+    <h2>Cor do LED</h2>
+    <div id="preview"></div>
+    <div class="rgb-row"><label for="r">Vermelho</label><input id="r" type="range" min="0" max="255" value="0"><input id="rn" type="number" min="0" max="255" value="0"></div>
+    <div class="rgb-row"><label for="g">Verde</label><input id="g" type="range" min="0" max="255" value="50"><input id="gn" type="number" min="0" max="255" value="50"></div>
+    <div class="rgb-row"><label for="b">Azul</label><input id="b" type="range" min="0" max="255" value="0"><input id="bn" type="number" min="0" max="255" value="0"></div>
+    <button id="send">Aplicar cor</button><button id="off">Apagar</button>
+    <div class="presets"><button class="red" data-color="255,0,0">Vermelho</button><button class="green" data-color="0,255,0">Verde</button><button class="blue" data-color="0,0,255">Azul</button><button class="white" data-color="255,255,255">Branco</button></div>
+    <p id="result">Aguardando conexão com o rosbridge.</p>
+  </div>
+  <script src="https://cdn.jsdelivr.net/npm/roslib@1.4.1/build/roslib.min.js"></script>
+  <script>
+    const url = document.querySelector('#url');
+    url.value = `ws://${location.hostname || 'localhost'}:9090`;
+    const status = document.querySelector('#status'), heartbeat = document.querySelector('#heartbeat'), signal = document.querySelector('#signal');
+    const result = document.querySelector('#result'), preview = document.querySelector('#preview');
+    const channels = ['r', 'g', 'b'];
+    let ros, ledTopic, reconnectTimer, lastHeartbeat = 0;
+    function setStatus(text, good) { status.textContent = text; status.className = good ? 'ok' : 'bad'; }
+    function connect() {
+      clearTimeout(reconnectTimer); setStatus('conectando...', false);
+      ros = new ROSLIB.Ros({ url: url.value });
+      ros.on('connection', () => {
+        setStatus('conectado', true);
+        ledTopic = new ROSLIB.Topic({ ros, name: '/led_color', messageType: 'esp32_msgs/msg/Color', queue_size: 1 });
+        result.textContent = 'Conectado. A cor será enviada pelo tópico rápido /led_color.';
+      });
+      ros.on('error', () => setStatus('erro de conexão', false));
+      ros.on('close', () => { setStatus('desconectado; tentando novamente...', false); reconnectTimer = setTimeout(connect, 3000); });
+      const heartbeatTopic = new ROSLIB.Topic({ ros, name: '/esp32/heartbeat', messageType: 'std_msgs/Int32' });
+      heartbeatTopic.subscribe(message => { heartbeat.textContent = message.data; lastHeartbeat = Date.now(); signal.textContent = 'sinal recebido'; });
+    }
+    function values() { return Object.fromEntries(channels.map(c => [c, Number(document.querySelector('#' + c).value)])); }
+    function updatePreview() { const c = values(); preview.style.background = `rgb(${c.r},${c.g},${c.b})`; channels.forEach(cn => document.querySelector('#' + cn + 'n').value = document.querySelector('#' + cn).value); }
+    function setColor(r, g, b) { [['r', r], ['g', g], ['b', b]].forEach(([id, value]) => document.querySelector('#' + id).value = value); updatePreview(); }
+    // esp32_msgs/msg/Color usa int8: 128..255 são enviados como -128..-1.
+    function signedByte(value) { const n = Number(value) & 255; return n > 127 ? n - 256 : n; }
+    function sendColor(color) {
+      if (!ledTopic) { result.textContent = 'Conecte o rosbridge antes de enviar.'; return; }
+      const wireColor = Object.fromEntries(channels.map(c => [c, signedByte(color[c])]));
+      ledTopic.publish(new ROSLIB.Message(wireColor));
+      result.textContent = 'Cor enviada pelo tópico /led_color.';
+    }
+    channels.forEach(c => { document.querySelector('#' + c).oninput = () => { updatePreview(); sendColor(values()); }; document.querySelector('#' + c + 'n').oninput = e => { document.querySelector('#' + c).value = Math.max(0, Math.min(255, Number(e.target.value) || 0)); updatePreview(); sendColor(values()); }; });
+    document.querySelector('#connect').onclick = connect;
+    document.querySelector('#send').onclick = () => sendColor(values());
+    document.querySelector('#off').onclick = () => sendColor({ r: 0, g: 0, b: 0 });
+    document.querySelectorAll('[data-color]').forEach(button => button.onclick = () => { const [r, g, b] = button.dataset.color.split(',').map(Number); setColor(r, g, b); sendColor({ r, g, b }); });
+    updatePreview();
+    setInterval(() => { if (!lastHeartbeat || Date.now() - lastHeartbeat > 3000) { signal.textContent = 'sem sinal do ESP32'; } }, 500);
+    connect();
+  </script>
+</body>
+</html>
