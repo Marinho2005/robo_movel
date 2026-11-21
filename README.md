@@ -38,6 +38,40 @@ O sketch recebe cores pelo tópico `/led_color`, controla o NeoPixel no GPIO 48,
 
 Depois do upload, feche o Monitor Serial antes de iniciar o Agent: a porta serial só pode ser usada por um processo por vez.
 
+## Versão Wi-Fi
+
+Para usar a rede sem o cabo USB, abra:
+
+```text
+firmware/esp32_ros_led_topic_wifi/esp32_ros_led_topic_wifi.ino
+```
+
+Antes do upload, altere estas configurações no início do arquivo:
+
+```cpp
+char wifi_ssid[] = "NOME_DA_REDE_2G4";
+char wifi_password[] = "SENHA_DA_REDE";
+char agent_ip[] = "192.168.0.78";
+const uint32_t agent_port = 8888;
+```
+
+Use uma rede Wi-Fi de 2,4 GHz. `agent_ip` deve ser o IP do computador que executará o micro-ROS Agent. O firmware Wi-Fi mantém o mesmo tópico rápido `/led_color`; somente o transporte muda de serial para UDP.
+
+Depois do upload, não é necessário manter o USB conectado para o micro-ROS. O ESP32 e o computador precisam estar na mesma rede e a porta UDP `8888` precisa estar acessível.
+
+### Agent Wi-Fi
+
+Inicie o Agent UDP em um painel do Terminator:
+
+```bash
+env -u AMENT_PREFIX_PATH -u CMAKE_PREFIX_PATH -u COLCON_PREFIX_PATH \
+bash -lc 'source /opt/ros/humble/setup.bash && \
+source /home/victorius/robo_movel/.build/uros_ws/install/local_setup.bash && \
+ros2 run micro_ros_agent micro_ros_agent udp4 --port 8888 -v4'
+```
+
+O rosbridge e o servidor do site continuam iguais aos comandos das seções anteriores. Se o IP do computador mudar, atualize `agent_ip` e faça novo upload.
+
 ## Iniciar o micro-ROS Agent
 
 A partir da raiz do projeto:
@@ -132,6 +166,7 @@ ros2 topic echo /led_color esp32_msgs/msg/Color'
 ```text
 robo_movel/
 ├── firmware/esp32_ros_led_topic/esp32_ros_led_topic.ino
+├── firmware/esp32_ros_led_topic_wifi/esp32_ros_led_topic_wifi.ino
 ├── firmware/teste_microros/
 ├── firmware/teste_microros_s3/
 ├── scripts/
