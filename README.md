@@ -74,6 +74,50 @@ python3 -m http.server 8080 --directory web
 
 Descubra o IP do computador com `hostname -I` e abra `http://IP_DO_PC:8080/`. O site oferece sliders RGB, pré-visualização, cores prontas e botão para apagar o LED.
 
+## Executar com Terminator
+
+O fluxo serial usa três terminais. Se o Terminator ainda não estiver instalado:
+
+```bash
+sudo apt install terminator
+```
+
+Abra-o com:
+
+```bash
+terminator
+```
+
+Crie três painéis usando `Ctrl+Shift+O` e `Ctrl+Shift+E`. Execute um comando em cada painel:
+
+### Painel 1 — micro-ROS Agent
+
+```bash
+cd /home/victorius/robo_movel
+env -u AMENT_PREFIX_PATH -u CMAKE_PREFIX_PATH -u COLCON_PREFIX_PATH \
+bash -lc 'source /opt/ros/humble/setup.bash && \
+source /home/victorius/robo_movel/.build/uros_ws/install/local_setup.bash && \
+ros2 run micro_ros_agent micro_ros_agent serial --dev /dev/ttyUSB0 -v4'
+```
+
+### Painel 2 — rosbridge
+
+```bash
+env -u AMENT_PREFIX_PATH -u CMAKE_PREFIX_PATH -u COLCON_PREFIX_PATH \
+bash -lc 'source /opt/ros/humble/setup.bash && \
+source /home/victorius/esp32_ros/ros2_ws/install/local_setup.bash && \
+ros2 launch rosbridge_server rosbridge_websocket_launch.xml'
+```
+
+### Painel 3 — servidor do site
+
+```bash
+cd /home/victorius/robo_movel
+python3 -m http.server 8080 --directory web
+```
+
+Descubra o endereço com `hostname -I` e abra `http://IP_DO_PC:8080/`. Para encerrar, pressione `Ctrl+C` no painel correspondente. Não execute `scripts/iniciar.sh` nesse fluxo, pois ele inicia o Agent UDP e este firmware usa a porta serial.
+
 ## Verificar o tópico
 
 ```bash
