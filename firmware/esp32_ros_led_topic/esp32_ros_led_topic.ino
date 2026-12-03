@@ -14,7 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "WiFi.h"
-#include <Adafruit_NeoPixel.h>
+#include <NewPing.h>
 #include <micro_ros_arduino.h>
 
 #include <rcl/error_handling.h>
@@ -24,10 +24,8 @@
 #include <rclc_parameter/rclc_parameter.h>
 #include <rmw_microros/rmw_microros.h>
 
-#include <esp32_msgs/msg/color.h>
-#include <esp32_msgs/msg/wifi.h>
-#include <esp32_msgs/msg/wifi_array.h>
-#include <esp32_msgs/srv/set_led_color.h>
+#include <geometry_msgs/msg/twist.h>
+#include <std_msgs/msg/float32.h>
 
 // Macros for error handling and task execution
 #define RCCHECK(fn)                                                            \
@@ -50,9 +48,21 @@
     }                                                                          \
   } while (0)
 
-// Pin and LED configuration
-#define LED_PIN 48
-#define NUM_LEDS 1
+// Motor driver pins (IN1/IN2 for each H-bridge channel).
+#define LEFT_MOTOR_IN1 26
+#define LEFT_MOTOR_IN2 25
+#define RIGHT_MOTOR_IN1 27
+#define RIGHT_MOTOR_IN2 14
+#define ULTRASONIC_TRIG_PIN 33
+#define ULTRASONIC_ECHO_PIN 32
+#define ULTRASONIC_MAX_DISTANCE_CM 400
+#define CMD_TIMEOUT_MS 800
+
+// Preencha antes do upload. Use uma rede Wi-Fi de 2,4 GHz.
+char wifi_ssid[] = "NOME_DA_REDE_2G4";
+char wifi_password[] = "SENHA_DA_REDE";
+char agent_ip[] = "10.128.83.6";
+const uint32_t agent_port = 8888;
 
 // Global variables and micro-ROS entities
 rcl_allocator_t allocator;
@@ -61,19 +71,16 @@ rcl_node_t node;
 rclc_parameter_server_t param_server;
 rclc_executor_t executor;
 
-rcl_publisher_t wifi_publisher;
-rcl_timer_t wifi_timer;
-rcl_service_t set_led_color_service;
-rcl_subscription_t led_color_subscription;
-
-esp32_msgs__msg__WifiArray wifi_msg;
-esp32_msgs__srv__SetLedColor_Request set_led_color_req;
-esp32_msgs__srv__SetLedColor_Response set_led_color_res;
-esp32_msgs__msg__Color led_color_msg;
-
-int64_t max_wifis = 10;
-Adafruit_NeoPixel strip =
-    Adafruit_NeoPixel(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
+rcl_subscription_t cmd_vel_subscription;
+rcl_publisher_t ultrasonic_publisher;
+rcl_timer_t ultrasonic_timer;
+geometry_msgs__msg__Twist cmd_vel_msg;
+std_msgs__msg__Float32 ultrasonic_msg;
+uint32_t last_cmd_ms = 0;
+uint32_t last_debug_ms = 0;
+bool wifi_ready = false;
+NewPing sonar(ULTRASONIC_TRIG_PIN, ULTRASONIC_ECHO_PIN,
+             ULTRASONIC_MAX_DISTANCE_CM);
 
 // Define possible states for the micro-ROS connection
 enum states {
@@ -83,144 +90,68 @@ enum states {
   AGENT_DISCONNECTED
 } state;
 
-// Set the color of the LED using RGB values
-void set_led_color(int r, int g, int b) {
-  strip.setPixelColor(0, strip.Color(r, g, b));
-  strip.show();
+void stop_motors() {
+  digitalWrite(LEFT_MOTOR_IN1, LOW); digitalWrite(LEFT_MOTOR_IN2, LOW);
+  digitalWrite(RIGHT_MOTOR_IN1, LOW); digitalWrite(RIGHT_MOTOR_IN2, LOW);
 }
 
-// Callback function for the "set_led_color" service
-void set_led_color_service_callback(const void *req, void *res) {
-  auto *req_in = (esp32_msgs__srv__SetLedColor_Request *)req;
-  auto *res_in = (esp32_msgs__srv__SetLedColor_Response *)res;
-
-  // Set the LED to the requested color
-  set_led_color(req_in->color.r, req_in->color.g, req_in->color.b);
-  res_in->success = true;
+void set_motor(int in1, int in2, float value) {
+  if (value > 0.1f) { digitalWrite(in1, HIGH); digitalWrite(in2, LOW); }
+  else if (value < -0.1f) { digitalWrite(in1, LOW); digitalWrite(in2, HIGH); }
+  else { digitalWrite(in1, LOW); digitalWrite(in2, LOW); }
 }
 
-// Fast, one-way color command for the web UI. Unlike the service, this does
-// not wait for a response and is suitable for frequent slider updates.
-void led_color_subscription_callback(const void *msg) {
-  const auto *color = (const esp32_msgs__msg__Color *)msg;
-  set_led_color(color->r, color->g, color->b);
+void cmd_vel_callback(const void *msg) {
+  const auto *cmd = (const geometry_msgs__msg__Twist *)msg;
+  float left = cmd->linear.x - cmd->angular.z;
+  float right = cmd->linear.x + cmd->angular.z;
+  set_motor(LEFT_MOTOR_IN1, LEFT_MOTOR_IN2, left);
+  set_motor(RIGHT_MOTOR_IN1, RIGHT_MOTOR_IN2, right);
+  last_cmd_ms = millis();
+  Serial.printf("[CMD] linear=%.2f angular=%.2f -> esquerda=%.2f direita=%.2f\n",
+                cmd->linear.x, cmd->angular.z, left, right);
 }
 
-// Scan for available Wi-Fi networks and return the result
-esp32_msgs__msg__Wifi *get_scanned_networks(size_t *result_size) {
-  // Allocate memory for storing scanned Wi-Fi information
-  esp32_msgs__msg__Wifi *result = (esp32_msgs__msg__Wifi *)malloc(
-      max_wifis * sizeof(esp32_msgs__msg__Wifi));
-  *result_size = 0;
-
-  if (result == nullptr) {
-    return nullptr; // Memory allocation failed
-  }
-
-  // Perform the network scan
-  int n = WiFi.scanNetworks();
-  if (n == -1) {
-    free(result);
-    return nullptr; // Scan failed
-  }
-
-  for (int i = 0; i < n && i < max_wifis; ++i) {
-    esp32_msgs__msg__Wifi msg;
-    msg.nr = i + 1;
-    msg.rssi = WiFi.RSSI(i);
-    msg.channel = WiFi.channel(i);
-
-    String ssid = WiFi.SSID(i);
-    String encryption;
-
-    // Determine encryption type
-    switch (WiFi.encryptionType(i)) {
-    case WIFI_AUTH_OPEN:
-      encryption = "open";
-      break;
-    case WIFI_AUTH_WEP:
-      encryption = "WEP";
-      break;
-    case WIFI_AUTH_WPA_PSK:
-      encryption = "WPA";
-      break;
-    case WIFI_AUTH_WPA2_PSK:
-      encryption = "WPA2";
-      break;
-    case WIFI_AUTH_WPA_WPA2_PSK:
-      encryption = "WPA+WPA2";
-      break;
-    case WIFI_AUTH_WPA2_ENTERPRISE:
-      encryption = "WPA2-EAP";
-      break;
-    case WIFI_AUTH_WPA3_PSK:
-      encryption = "WPA3";
-      break;
-    case WIFI_AUTH_WPA2_WPA3_PSK:
-      encryption = "WPA2+WPA3";
-      break;
-    case WIFI_AUTH_WAPI_PSK:
-      encryption = "WAPI";
-      break;
-    default:
-      encryption = "unknown";
-    }
-
-    // Allocate memory for SSID and encryption type
-    msg.ssid.data = (char *)malloc(ssid.length() + 1);
-    msg.encryption.data = (char *)malloc(encryption.length() + 1);
-
-    if (msg.ssid.data == nullptr || msg.encryption.data == nullptr) {
-      free(msg.ssid.data);
-      free(msg.encryption.data);
-      continue;
-    }
-
-    // Copy SSID and encryption type into message fields
-    strncpy(msg.ssid.data, ssid.c_str(), ssid.length() + 1);
-    msg.ssid.size = ssid.length();
-    msg.ssid.capacity = ssid.length() + 1;
-
-    strncpy(msg.encryption.data, encryption.c_str(), encryption.length() + 1);
-    msg.encryption.size = encryption.length();
-    msg.encryption.capacity = encryption.length() + 1;
-
-    result[*result_size] = msg;
-    (*result_size)++;
-  }
-
-  WiFi.scanDelete(); // Free resources allocated by the scan
-  return result;
+void print_debug_status(const char *state_name) {
+  if (millis() - last_debug_ms < 2000) return;
+  last_debug_ms = millis();
+  Serial.printf("[STATUS] %s | WiFi=%s | IP=%s | RSSI=%d | Agent=%s:%lu\n",
+                state_name,
+                WiFi.status() == WL_CONNECTED ? "conectado" : "desconectado",
+                WiFi.localIP().toString().c_str(), WiFi.RSSI(), agent_ip,
+                (unsigned long)agent_port);
 }
 
-// Timer callback to publish scanned networks
-void timer_callback(rcl_timer_t *timer, int64_t last_call_time) {
-  if (timer == NULL)
-    return;
-
-  size_t num_networks = 0;
-  esp32_msgs__msg__Wifi *networks = get_scanned_networks(&num_networks);
-
-  if (networks == nullptr)
-    return; // No networks scanned
-
-  wifi_msg.wifis.data = networks;
-  wifi_msg.wifis.capacity = max_wifis;
-  wifi_msg.wifis.size = num_networks;
-
-  // Publish the scanned Wi-Fi networks
-  rcl_publish(&wifi_publisher, &wifi_msg, NULL);
-
-  // Free the allocated memory after publishing
-  for (size_t i = 0; i < num_networks; i++) {
-    free(networks[i].ssid.data);
-    free(networks[i].encryption.data);
+bool connect_wifi() {
+  Serial.printf("[WIFI] Conectando em '%s'", wifi_ssid);
+  WiFi.begin(wifi_ssid, wifi_password);
+  uint32_t started = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - started < 20000) {
+    Serial.print(".");
+    delay(500);
   }
-  free(networks);
+  Serial.println();
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.printf("[WIFI] Falha. status=%d. Confira SSID, senha e rede 2.4 GHz.\n",
+                  WiFi.status());
+    return false;
+  }
+  Serial.printf("[WIFI] Conectado. IP=%s RSSI=%d dBm\n",
+                WiFi.localIP().toString().c_str(), WiFi.RSSI());
+  return true;
+}
+
+void ultrasonic_timer_callback(rcl_timer_t *timer, int64_t last_call_time) {
+  (void)last_call_time;
+  if (timer == NULL) return;
+  // NewPing retorna 0 quando não recebe eco dentro do limite configurado.
+  ultrasonic_msg.data = sonar.ping_cm();
+  rcl_publish(&ultrasonic_publisher, &ultrasonic_msg, NULL);
 }
 
 // Initialize micro-ROS entities
 bool create_entities() {
+  Serial.println("[ROS] Agent encontrado; criando node e assinatura /cmd_vel...");
   allocator = rcl_get_default_allocator();
 
   // Initialize support and node
@@ -230,23 +161,20 @@ bool create_entities() {
   // Initialize parameter server
   RCCHECK(rclc_parameter_server_init_default(&param_server, &node));
 
-  // Initialize Wi-Fi publisher
-  RCCHECK(rclc_publisher_init_default(
-      &wifi_publisher, &node,
-      ROSIDL_GET_MSG_TYPE_SUPPORT(esp32_msgs, msg, WifiArray), "wifi_scan"));
-
-  // Initialize "set_led_color" service
-  set_led_color(0, 0, 0); // Turn off LED initially
-  RCCHECK(rclc_service_init_default(
-      &set_led_color_service, &node,
-      ROSIDL_GET_SRV_TYPE_SUPPORT(esp32_msgs, srv, SetLedColor),
-      "/set_led_color"));
-
-  // Fast color topic used by the web UI.
+  // Motor command topic used by the web UI.
   RCCHECK(rclc_subscription_init_default(
-      &led_color_subscription, &node,
-      ROSIDL_GET_MSG_TYPE_SUPPORT(esp32_msgs, msg, Color),
-      "/led_color"));
+      &cmd_vel_subscription, &node,
+      ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Twist),
+      "/cmd_vel"));
+
+  RCCHECK(rclc_publisher_init_default(
+      &ultrasonic_publisher, &node,
+      ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32),
+      "/ultrasonic/distance_cm"));
+
+  RCCHECK(rclc_timer_init_default(
+      &ultrasonic_timer, &support,
+      RCL_MS_TO_NS(100), ultrasonic_timer_callback));
 
   // Initialize executor
   executor = rclc_executor_get_zero_initialized_executor();
@@ -254,22 +182,12 @@ bool create_entities() {
                              RCLC_EXECUTOR_PARAMETER_SERVER_HANDLES + 2,
                              &allocator));
   RCCHECK(rclc_executor_add_parameter_server(&executor, &param_server, NULL));
-  // Do not add the Wi-Fi scan timer here: WiFi.scanNetworks() is blocking and
-  // can delay the LED topic by several seconds.
-  RCCHECK(rclc_executor_add_service(&executor, &set_led_color_service,
-                                    &set_led_color_req, &set_led_color_res,
-                                    set_led_color_service_callback));
   RCCHECK(rclc_executor_add_subscription(
-      &executor, &led_color_subscription, &led_color_msg,
-      &led_color_subscription_callback, ON_NEW_DATA));
+      &executor, &cmd_vel_subscription, &cmd_vel_msg,
+      &cmd_vel_callback, ON_NEW_DATA));
+  RCCHECK(rclc_executor_add_timer(&executor, &ultrasonic_timer));
 
-  // Initialize parameters
-  RCCHECK(rclc_add_parameter(&param_server, "max_wifis", RCLC_PARAMETER_INT));
-  RCCHECK(rclc_parameter_set_int(&param_server, "max_wifis", max_wifis));
-  RCCHECK(rclc_add_parameter_description(
-      &param_server, "max_wifis", "Maximum number of wifis to scan", ""));
-  RCCHECK(rclc_parameter_get_int(&param_server, "max_wifis", &max_wifis));
-
+  Serial.println("[ROS] Node conectado e /cmd_vel pronto.");
   return true;
 }
 
@@ -278,39 +196,67 @@ void destroy_entities() {
   rmw_context_t *rmw_context = rcl_context_get_rmw_context(&support.context);
   (void)rmw_uros_set_context_entity_destroy_session_timeout(rmw_context, 0);
 
-  rcl_publisher_fini(&wifi_publisher, &node);
-  rcl_service_fini(&set_led_color_service, &node);
-  rcl_subscription_fini(&led_color_subscription, &node);
+  rcl_subscription_fini(&cmd_vel_subscription, &node);
+  rcl_publisher_fini(&ultrasonic_publisher, &node);
+  rcl_timer_fini(&ultrasonic_timer);
   rclc_parameter_server_fini(&param_server, &node);
   rclc_executor_fini(&executor);
   rcl_node_fini(&node);
   rclc_support_fini(&support);
 
-  set_led_color(0, 0, 0); // Turn off LED on cleanup
+  stop_motors();
 }
 
 // Arduino setup function
 void setup() {
-  WiFi.mode(WIFI_STA); // Set Wi-Fi to station mode
-  WiFi.disconnect();   // Disconnect from any previously connected networks
+  Serial.begin(115200);
+  delay(300);
+  Serial.println("\n[BOOT] Robo movel ESP32 iniciando...");
+  Serial.printf("[CONFIG] WiFi SSID=%s | Agent=%s:%lu\n", wifi_ssid, agent_ip,
+                (unsigned long)agent_port);
+  pinMode(LEFT_MOTOR_IN1, OUTPUT); pinMode(LEFT_MOTOR_IN2, OUTPUT);
+  pinMode(RIGHT_MOTOR_IN1, OUTPUT); pinMode(RIGHT_MOTOR_IN2, OUTPUT);
+  stop_motors();
 
-  strip.begin();
-  strip.show(); // Initialize LED strip
-
-  set_microros_transports(); // Initialize micro-ROS transports
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.disconnect();
+  wifi_ready = connect_wifi();
+  if (wifi_ready) {
+    set_microros_wifi_transports(wifi_ssid, wifi_password, agent_ip,
+                                 agent_port);
+    Serial.println("[WIFI] Transporte micro-ROS configurado.");
+  } else {
+    Serial.println("[WIFI] Transporte nao iniciado; nova tentativa em 5 segundos.");
+  }
   state = WAITING_AGENT;
 }
 
 // Arduino loop function
 void loop() {
+  if (!wifi_ready) {
+    static uint32_t last_wifi_retry = 0;
+    if (millis() - last_wifi_retry >= 5000) {
+      last_wifi_retry = millis();
+      wifi_ready = connect_wifi();
+      if (wifi_ready) {
+        set_microros_wifi_transports(wifi_ssid, wifi_password, agent_ip,
+                                     agent_port);
+        Serial.println("[WIFI] Transporte micro-ROS configurado.");
+      }
+    }
+    return;
+  }
   switch (state) {
   case WAITING_AGENT:
+    print_debug_status("aguardando Agent");
     // Check if the micro-ROS agent is available every 500 ms
     EXECUTE_EVERY_N_MS(500, state = (RMW_RET_OK == rmw_uros_ping_agent(100, 1))
                                         ? AGENT_AVAILABLE
                                         : WAITING_AGENT;);
     break;
   case AGENT_AVAILABLE:
+    print_debug_status("Agent respondeu");
     // Attempt to create entities when the agent is available
     state = (true == create_entities()) ? AGENT_CONNECTED : WAITING_AGENT;
     if (state == WAITING_AGENT) {
@@ -318,11 +264,13 @@ void loop() {
     }
     break;
   case AGENT_CONNECTED:
+    print_debug_status("conectado");
     // Maintain connection and spin executor
     EXECUTE_EVERY_N_MS(200, state = (RMW_RET_OK == rmw_uros_ping_agent(100, 1))
                                         ? AGENT_CONNECTED
                                         : AGENT_DISCONNECTED;);
     if (state == AGENT_CONNECTED) {
+      if (millis() - last_cmd_ms > CMD_TIMEOUT_MS) stop_motors();
       rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
     }
     break;
