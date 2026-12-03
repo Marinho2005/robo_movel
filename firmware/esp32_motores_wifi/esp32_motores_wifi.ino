@@ -1,4 +1,5 @@
-// Copyright (C) 2025 Miguel Ángel González Santamarta e Victor Marinho B da S Lima
+// Baseado no exemplo de Miguel Ángel González Santamarta
+// Adaptado e modificado por Victor Marinho B da S Lima
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
